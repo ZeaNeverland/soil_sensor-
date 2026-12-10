@@ -10,6 +10,84 @@ create index if not exists readings_device_created_idx
 
 alter table public.readings enable row level security;
 
+grant usage on schema public to authenticated;
+grant select on table public.readings to authenticated;
+
+drop policy if exists "Authenticated users can read readings" on public.readings;
+create policy "Authenticated users can read readings"
+  on public.readings
+  for select
+  to authenticated
+  using (true);
+
+create table if not exists public.dashboard_presence (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  email text not null,
+  last_seen timestamptz not null default now()
+);
+
+alter table public.dashboard_presence enable row level security;
+
+grant select, insert, update, delete on table public.dashboard_presence to authenticated;
+
+drop policy if exists "Authenticated users can see active dashboard users"
+  on public.dashboard_presence;
+create policy "Authenticated users can see active dashboard users"
+  on public.dashboard_presence
+  for select
+  to authenticated
+  using (last_seen > now() - interval '90 seconds');
+
+drop policy if exists "Users can create their own dashboard presence"
+  on public.dashboard_presence;
+create policy "Users can create their own dashboard presence"
+  on public.dashboard_presence
+  for insert
+  to authenticated
+  with check (
+    user_id = (select auth.uid())
+    and last_seen > now() - interval '2 minutes'
+    and last_seen <= now() + interval '30 seconds'
+  );
+
+drop policy if exists "Users can update their own dashboard presence"
+  on public.dashboard_presence;
+create policy "Users can update their own dashboard presence"
+  on public.dashboard_presence
+  for update
+  to authenticated
+  using (user_id = (select auth.uid()))
+  with check (
+    user_id = (select auth.uid())
+    and last_seen > now() - interval '2 minutes'
+    and last_seen <= now() + interval '30 seconds'
+  );
+
+drop policy if exists "Users can delete their own dashboard presence"
+  on public.dashboard_presence;
+create policy "Users can delete their own dashboard presence"
+  on public.dashboard_presence
+  for delete
+  to authenticated
+  using (user_id = (select auth.uid()));
+
+create or replace function public.set_dashboard_presence_email()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.email := coalesce(auth.jwt() ->> 'email', 'User ' || pg_catalog.left(new.user_id::text, 8));
+  return new;
+end;
+$$;
+
+drop trigger if exists set_dashboard_presence_email on public.dashboard_presence;
+create trigger set_dashboard_presence_email
+  before insert or update on public.dashboard_presence
+  for each row
+  execute function public.set_dashboard_presence_email();
+
 grant usage on schema public to service_role;
 grant all privileges on table public.readings to service_role;
 grant usage, select on sequence public.readings_id_seq to service_role;

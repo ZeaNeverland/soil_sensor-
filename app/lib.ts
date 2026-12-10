@@ -23,11 +23,6 @@ export function isDevice(req: Request) {
     req.headers.get('x-device-key') === process.env.DEVICE_KEY;
 }
 
-export function isDash(req: Request) {
-  return Boolean(process.env.DASH_KEY) &&
-    req.headers.get('x-dash-key') === process.env.DASH_KEY;
-}
-
 export function unauthorized() {
   return Response.json({ error: 'unauthorized' }, { status: 401 });
 }

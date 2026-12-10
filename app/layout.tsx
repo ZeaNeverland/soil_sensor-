@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Smart Soil",
+  title: "Terra Matric",
   description: "Dashboard monitoring kelembapan tanah berbasis ESP32",
 };
 

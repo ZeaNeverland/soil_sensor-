@@ -1,5 +1,5 @@
 // Letakkan di: app/api/soil/route.ts
-import { sb, isDevice, isDash, unauthorized } from '../../lib';
+import { sb, isDevice, unauthorized } from '../../lib';
 
 async function databaseError(r: Response) {
   const detail = await r.text();
@@ -43,29 +43,4 @@ export async function POST(req: Request) {
   }
   if (!r.ok) return databaseError(r);
   return Response.json({ ok: true });
-}
-
-// Dashboard membaca riwayat
-export async function GET(req: Request) {
-  if (!isDash(req)) return unauthorized();
-
-  const { searchParams } = new URL(req.url);
-  const deviceId = searchParams.get('deviceId') ?? '';
-  const limit = Math.min(200, Math.max(1, Number(searchParams.get('limit') ?? 40)));
-
-  let r: Response;
-  try {
-    r = await sb(
-      `readings?select=value,created_at&device_id=eq.${encodeURIComponent(
-        deviceId
-      )}&order=created_at.desc&limit=${limit}`
-    );
-  } catch (error) {
-    console.error(error);
-    return Response.json({ error: 'database tidak dikonfigurasi' }, { status: 500 });
-  }
-  if (!r.ok) return databaseError(r);
-
-  const rows = (await r.json()) as { value: number; created_at: string }[];
-  return Response.json({ readings: rows.reverse() });
 }

@@ -1,0 +1,4 @@
+project_id = "spuxtxozjrrimcjtchad"
+
+[functions.soil-readings]
+verify_jwt = false
