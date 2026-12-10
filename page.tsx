@@ -1,6 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import { supabase } from './supabase';
 
 const DEVICE_ID = process.env.NEXT_PUBLIC_DEVICE_ID || 'esp32-demo-12345';
 const POLL_MS = 4000;
@@ -8,21 +10,70 @@ const ONLINE_WINDOW_MS = 20000;
 
 type Reading = { value: number; created_at: string };
 type Activity = { id: number; title: string; detail: string; time: string };
+type ActiveUser = { user_id: string; email: string; last_seen: string };
+type ReadingsResult =
+  | { ok: true; readings: Reading[] }
+  | { ok: false; message: string };
 
-const DEMO_READINGS: Reading[] = [
-  { value: 38, created_at: '2026-11-21T14:00:00.000Z' },
-  { value: 41, created_at: '2026-11-21T14:15:00.000Z' },
-  { value: 44, created_at: '2026-11-21T14:30:00.000Z' },
-  { value: 42, created_at: '2026-11-21T14:45:00.000Z' },
-  { value: 39, created_at: '2026-11-21T15:00:00.000Z' },
-  { value: 36, created_at: '2026-11-21T15:15:00.000Z' },
-  { value: 33, created_at: '2026-11-21T15:30:00.000Z' },
-  { value: 31, created_at: '2026-11-21T15:45:00.000Z' },
-  { value: 28, created_at: '2026-11-21T16:00:00.000Z' },
-  { value: 26, created_at: '2026-11-21T16:15:00.000Z' },
-  { value: 24, created_at: '2026-11-21T16:30:00.000Z' },
-  { value: 27, created_at: '2026-11-21T16:45:00.000Z' },
-];
+function isReading(value: unknown): value is Reading {
+  return typeof value === 'object' &&
+    value !== null &&
+    'value' in value &&
+    typeof value.value === 'number' &&
+    'created_at' in value &&
+    typeof value.created_at === 'string';
+}
+
+async function fetchDashboardReadings(): Promise<ReadingsResult> {
+  if (!supabase) {
+    return {
+      ok: false,
+      message: 'Konfigurasi Supabase belum lengkap. Atur URL dan anon key di environment dashboard.',
+    };
+  }
+
+  try {
+    const { data, error: queryError } = await supabase
+      .from('readings')
+      .select('value, created_at')
+      .eq('device_id', DEVICE_ID)
+      .order('created_at', { ascending: true })
+      .limit(40);
+
+    if (queryError) {
+      return {
+        ok: false,
+        message: queryError.code === '42501'
+          ? 'Akses database ditolak oleh RLS. Terapkan policy authenticated di supabase/schema.sql.'
+          : `Gagal membaca data Supabase: ${queryError.message}`,
+      };
+    }
+
+    if (!data.every(isReading)) {
+      return {
+        ok: false,
+        message: 'Respons Supabase tidak sesuai format pembacaan sensor.',
+      };
+    }
+
+    return { ok: true, readings: data };
+  } catch {
+    return {
+      ok: false,
+      message: 'Tidak dapat menghubungi Supabase Data API. Periksa koneksi dan URL project.',
+    };
+  }
+}
+
+const DEMO_VALUES = [38, 41, 44, 42, 39, 36, 33, 31, 28, 26, 24, 27];
+
+function createDemoReadings(): Reading[] {
+  const now = Date.now();
+  return DEMO_VALUES.map((value, index) => ({
+    value,
+    created_at: new Date(now - (DEMO_VALUES.length - index) * POLL_MS).toISOString(),
+  }));
+}
 
 function levelOf(value: number | null) {
   if (value === null) {
@@ -119,21 +170,32 @@ function AreaChart({ data }: { data: Reading[] }) {
 }
 
 export default function Home() {
-  const [key, setKey] = useState<string | null>(null);
-  const [input, setInput] = useState('');
+  const [session, setSession] = useState<Session | null>(null);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [readings, setReadings] = useState<Reading[]>([]);
+  const [demoReadings, setDemoReadings] = useState<Reading[]>([]);
+  const [activeUsers, setActiveUsers] = useState<ActiveUser[]>([]);
+  const [presenceError, setPresenceError] = useState('');
   const [simulation, setSimulation] = useState(false);
   const [notifications, setNotifications] = useState(true);
   const [threshold, setThreshold] = useState(30);
   const [profile, setProfile] = useState('Monstera');
   const [manualLogs, setManualLogs] = useState<Activity[]>([]);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [now, setNow] = useState(0);
 
   useEffect(() => {
+    let cancelled = false;
+    let unsubscribe = () => {};
     const timer = window.setTimeout(() => {
       try {
-        setKey(localStorage.getItem('dashKey') || '');
         setNotifications(localStorage.getItem('soilNotifications') !== 'false');
         setProfile(localStorage.getItem('soilProfile') || 'Monstera');
         setThreshold(Number(localStorage.getItem('soilThreshold') || 30));
@@ -141,43 +203,100 @@ export default function Home() {
         const savedLogs = localStorage.getItem('soilManualLogs');
         if (savedLogs) setManualLogs(JSON.parse(savedLogs) as Activity[]);
       } catch {
-        setKey('');
+        setError('Pengaturan lokal dashboard tidak dapat dibaca.');
       }
+
+      if (!supabase) {
+        setError('Konfigurasi Supabase belum lengkap. Atur NEXT_PUBLIC_SUPABASE_URL dan NEXT_PUBLIC_SUPABASE_ANON_KEY.');
+        setIsCheckingSession(false);
+        return;
+      }
+
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+        setSession(nextSession);
+      });
+      unsubscribe = () => subscription.unsubscribe();
+      void supabase.auth.getSession().then(({ data, error: sessionError }) => {
+        if (cancelled) return;
+        if (sessionError) setError(`Gagal memeriksa sesi: ${sessionError.message}`);
+        setSession(data.session);
+        setIsCheckingSession(false);
+      }).catch(() => {
+        if (cancelled) return;
+        setError('Tidak dapat memeriksa sesi Supabase. Periksa koneksi.');
+        setIsCheckingSession(false);
+      });
     }, 0);
-    return () => window.clearTimeout(timer);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unsubscribe();
+    };
   }, []);
 
+  useEffect(() => {
+    const client = supabase;
+    if (!session || !client) {
+      return;
+    }
+
+    let cancelled = false;
+    const updatePresence = async () => {
+      const { error: heartbeatError } = await client
+        .from('dashboard_presence')
+        .upsert({
+          user_id: session.user.id,
+          email: session.user.email ?? session.user.id,
+          last_seen: new Date().toISOString(),
+        }, { onConflict: 'user_id' });
+
+      if (heartbeatError) {
+        if (!cancelled) {
+          setPresenceError(`Daftar login belum tersedia. Jalankan SQL terbaru dari supabase/schema.sql: ${heartbeatError.message}`);
+        }
+        return;
+      }
+
+      const cutoff = new Date(Date.now() - 90_000).toISOString();
+      const { data, error: listError } = await client
+        .from('dashboard_presence')
+        .select('user_id, email, last_seen')
+        .gt('last_seen', cutoff)
+        .order('last_seen', { ascending: false });
+
+      if (cancelled) return;
+      if (listError) {
+        setPresenceError(`Gagal memuat daftar login: ${listError.message}`);
+        return;
+      }
+
+      setPresenceError('');
+      setActiveUsers(data);
+    };
+
+    void updatePresence();
+    const timer = window.setInterval(() => { void updatePresence(); }, 25_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [session]);
+
   const load = useCallback(async () => {
-    if (!key || simulation) return;
-    try {
-      const response = await fetch(
-        `/api/soil?deviceId=${encodeURIComponent(DEVICE_ID)}&limit=40`,
-        { headers: { 'x-dash-key': key }, cache: 'no-store' }
-      );
-      if (response.status === 401) {
-        localStorage.removeItem('dashKey');
-        setKey('');
-        setError('Kunci dashboard salah');
-        return;
-      }
-      if (response.status === 500) {
-        setError('Database belum dikonfigurasi. Periksa SUPABASE_SERVICE_ROLE_KEY.');
-        return;
-      }
-      if (!response.ok) {
-        setError(`Server mengembalikan status ${response.status}`);
-        return;
-      }
-      setReadings((await response.json()).readings);
+    if (!session || simulation) return;
+    const result = await fetchDashboardReadings();
+    if (result.ok) {
+      setReadings(result.readings);
       setError('');
       setNow(Date.now());
-    } catch {
-      setError('Gagal menghubungi server');
+      return;
     }
-  }, [key, simulation]);
+    setError(result.message);
+  }, [session, simulation]);
 
   useEffect(() => {
-    if (!key) return;
+    if (!session) return;
     const initialLoad = window.setTimeout(() => { void load(); }, 0);
     const timer = window.setInterval(load, POLL_MS);
     const refreshWhenVisible = () => {
@@ -189,16 +308,46 @@ export default function Home() {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
     };
-  }, [key, load]);
+  }, [session, load]);
 
-  const displayedReadings = simulation ? DEMO_READINGS : readings;
+  useEffect(() => {
+    if (!simulation) return;
+
+    let interval: number | undefined;
+    const seedTimer = window.setTimeout(() => {
+      setDemoReadings(createDemoReadings());
+      setNow(Date.now());
+      interval = window.setInterval(() => {
+        const createdAt = new Date().toISOString();
+        setDemoReadings((current) => {
+          const previousValue = current[current.length - 1]?.value ?? 45;
+          const drift = previousValue < 35 ? 1 : previousValue > 65 ? -1 : 0;
+          const variation = Math.floor(Math.random() * 7) - 3;
+          const change = drift + variation || (Math.random() < 0.5 ? -1 : 1);
+          const nextValue = Math.min(80, Math.max(20, previousValue + change));
+          return [
+            ...current.slice(-39),
+            { value: nextValue, created_at: createdAt },
+          ];
+        });
+        setNow(Date.now());
+      }, POLL_MS);
+    }, 0);
+
+    return () => {
+      window.clearTimeout(seedTimer);
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, [simulation]);
+
+  const displayedReadings = simulation ? demoReadings : readings;
   const last = displayedReadings[displayedReadings.length - 1];
   const value = last?.value ?? null;
   const level = levelOf(value);
   const age = last && now > 0
     ? now - new Date(last.created_at).getTime()
     : Infinity;
-  const online = simulation ? true : age < ONLINE_WINDOW_MS;
+  const online = !simulation && age < ONLINE_WINDOW_MS;
 
   const values = displayedReadings.map((reading) => reading.value);
   const minimum = values.length ? Math.round(Math.min(...values)) : null;
@@ -219,34 +368,175 @@ export default function Home() {
     try { localStorage.setItem('soilManualLogs', JSON.stringify(nextLogs)); } catch {}
   }
 
-  function logout() {
-    try { localStorage.removeItem('dashKey'); } catch {}
-    setInput('');
+  async function logout() {
+    if (!supabase) return;
+    const { error: presenceDeleteError } = await supabase
+      .from('dashboard_presence')
+      .delete()
+      .eq('user_id', session?.user.id ?? '');
+    const { error: signOutError } = await supabase.auth.signOut();
+    if (signOutError) {
+      setError(`Gagal keluar: ${signOutError.message}`);
+      return;
+    }
+    if (presenceDeleteError) {
+      setPresenceError(`Sesi akan hilang dari daftar aktif dalam 90 detik: ${presenceDeleteError.message}`);
+    }
+    setPassword('');
     setError('');
-    setKey('');
+    setReadings([]);
   }
 
-  if (key === null) {
-    return <main className="loading-screen"><div className="loader" /></main>;
+  async function handleAuthSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !email.trim() || !password || isAuthenticating) return;
+
+    if (isSignUp && password !== confirmPassword) {
+      setError('Konfirmasi password tidak sama.');
+      return;
+    }
+
+    setIsAuthenticating(true);
+    setError('');
+    setNotice('');
+    try {
+      if (isSignUp) {
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+        });
+
+        if (signUpError) {
+          setError(`Pembuatan akun gagal: ${signUpError.message}`);
+          return;
+        }
+
+        setPassword('');
+        setConfirmPassword('');
+        if (data.session) {
+          setSession(data.session);
+        } else {
+          setIsSignUp(false);
+          setNotice('Akun berhasil dibuat. Periksa email untuk konfirmasi, lalu masuk.');
+        }
+        return;
+      }
+
+      const { data, error: signInError } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+
+      if (signInError) {
+        setError(signInError.message === 'Invalid login credentials'
+          ? 'Email atau password salah.'
+          : `Login Supabase gagal: ${signInError.message}`);
+        return;
+      }
+
+      setSession(data.session);
+      setPassword('');
+      setConfirmPassword('');
+    } catch {
+      setError(`Tidak dapat menghubungi Supabase Auth saat ${isSignUp ? 'membuat akun' : 'masuk'}. Periksa koneksi dan URL project.`);
+    } finally {
+      setIsAuthenticating(false);
+    }
   }
 
-  if (key === '') {
+  function toggleAuthMode() {
+    setIsSignUp((current) => !current);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setError('');
+    setNotice('');
+  }
+
+  if (isCheckingSession) {
+    return (
+      <main className="loading-screen">
+        <div className="loader" />
+        <span>Memeriksa sesi Supabase...</span>
+      </main>
+    );
+  }
+
+  if (!session) {
     return (
       <main className="login-screen">
         <section className="login-card">
           <div className="brand-mark"><LeafIcon size={34} /></div>
           <h1>Terra Matric</h1>
-          <p>Masukkan kunci untuk membuka dashboard.</p>
-          <form onSubmit={(event) => {
-            event.preventDefault();
-            if (!input) return;
-            try { localStorage.setItem('dashKey', input); } catch {}
-            setKey(input);
-          }}>
-            <input type="password" value={input} onChange={(event) => setInput(event.target.value)} placeholder="Kunci dashboard" />
-            <button type="submit">Masuk Dashboard</button>
+          <p>{isSignUp ? 'Buat akun untuk mengakses dashboard.' : 'Masuk dengan akun Supabase untuk melihat kondisi tanaman.'}</p>
+          <form onSubmit={handleAuthSubmit}>
+            <label htmlFor="dashboard-email">Email</label>
+            <input
+              id="dashboard-email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="nama@email.com"
+              autoComplete="username"
+              required
+              disabled={isAuthenticating}
+            />
+            <label htmlFor="dashboard-password">Password</label>
+            <div className="password-input-wrap">
+              <input
+                id="dashboard-password"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder={isSignUp ? 'Buat password' : 'Password akun Supabase'}
+                autoComplete={isSignUp ? 'new-password' : 'current-password'}
+                minLength={isSignUp ? 6 : undefined}
+                required
+                disabled={isAuthenticating}
+              />
+              <button
+                className="password-toggle"
+                type="button"
+                onClick={() => setShowPassword((current) => !current)}
+                aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                aria-pressed={showPassword}
+                disabled={isAuthenticating}
+              >
+                {showPassword ? 'Sembunyikan' : 'Lihat'}
+              </button>
+            </div>
+            {isSignUp && (
+              <>
+                <label htmlFor="dashboard-confirm-password">Konfirmasi password</label>
+                <input
+                  id="dashboard-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
+                  value={confirmPassword}
+                  onChange={(event) => setConfirmPassword(event.target.value)}
+                  placeholder="Ulangi password"
+                  autoComplete="new-password"
+                  minLength={6}
+                  required
+                  disabled={isAuthenticating}
+                />
+              </>
+            )}
+            <button type="submit" disabled={isAuthenticating || !email.trim() || !password || !supabase}>
+              {isAuthenticating
+                ? (isSignUp ? 'Membuat akun...' : 'Memeriksa akun...')
+                : (isSignUp ? 'Buat Akun' : 'Masuk Dashboard')}
+            </button>
           </form>
-          {error && <div className="error-message">{error}</div>}
+          {error && <div className="error-message" role="alert">{error}</div>}
+          {notice && <div className="success-message" role="status">{notice}</div>}
+          <button className="auth-switch" type="button" onClick={toggleAuthMode} disabled={isAuthenticating}>
+            {isSignUp ? 'Kembali ke Login' : 'Membuat akun'}
+          </button>
+          <div className="login-footnote">
+            {isSignUp
+              ? 'Password minimal 6 karakter. Anda mungkin perlu mengonfirmasi akun melalui email.'
+              : 'Dashboard hanya menampilkan data untuk user terautentikasi.'}
+          </div>
         </section>
       </main>
     );
@@ -268,26 +558,31 @@ export default function Home() {
         <div className="brand">
           <div className="brand-mark"><LeafIcon size={28} /></div>
           <div>
-            <h1>Smart Soil</h1>
+            <h1>Terra Matric</h1>
             <p>Pot Monstera - Teras Depan</p>
           </div>
         </div>
         <div className="header-actions">
+          <div className="session-pill"><i /> Sesi aktif</div>
           <div className="update-time">
             <span>Terakhir update</span>
             <strong>{last ? new Date(last.created_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '--'}</strong>
           </div>
-          <div className={`connection ${online ? 'online' : 'offline'}`}>
+          <div className={`connection ${simulation ? 'simulated' : online ? 'online' : 'offline'}`}>
             <i />
-            ESP32 {online ? 'Online' : 'Offline'}
+            {simulation ? 'Data Simulasi' : `ESP32 ${online ? 'Online' : 'Offline'}`}
           </div>
           <button
             className={`demo-toggle ${simulation ? 'active' : ''}`}
-            onClick={() => setSimulation((current) => {
-              const next = !current;
+            onClick={() => {
+              const next = !simulation;
+              if (next) {
+                setDemoReadings(createDemoReadings());
+                setNow(Date.now());
+              }
+              setSimulation(next);
               try { localStorage.setItem('soilSimulation', String(next)); } catch {}
-              return next;
-            })}
+            }}
           >
             <span />
             Mode Simulasi
@@ -299,6 +594,27 @@ export default function Home() {
       </header>
 
       {error && <div className="error-banner">{error}</div>}
+      {presenceError && <div className="error-banner">{presenceError}</div>}
+
+      <section className="active-users panel" aria-label="Pengguna yang sedang login">
+        <div className="active-users-heading">
+          <strong>Login aktif</strong>
+          <span>{activeUsers.length} user</span>
+        </div>
+        {activeUsers.length ? (
+          <ul>
+            {activeUsers.map((user) => (
+              <li key={user.user_id}>
+                <i />
+                <span>{user.email}{user.user_id === session.user.id ? ' (Anda)' : ''}</span>
+                <small>Aktif</small>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>Memuat pengguna aktif...</p>
+        )}
+      </section>
 
       <div className="dashboard-grid">
         <div className="left-column">
