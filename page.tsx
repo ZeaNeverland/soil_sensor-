@@ -65,7 +65,8 @@ async function fetchDashboardReadings(): Promise<ReadingsResult> {
   }
 }
 
-const DEMO_VALUES = [38, 41, 44, 42, 39, 36, 33, 31, 28, 26, 24, 27];
+const DEMO_VALUES = [38, 41, 44, 42, 39, 36, 33, 31, 34, 37, 38, 40];
+const DEMO_CYCLE = [42, 50, 58, 66, 61, 55, 49, 43, 37, 31, 35, 39];
 
 function createDemoReadings(): Reading[] {
   const now = Date.now();
@@ -73,6 +74,11 @@ function createDemoReadings(): Reading[] {
     value,
     created_at: new Date(now - (DEMO_VALUES.length - index) * POLL_MS).toISOString(),
   }));
+}
+
+function nextDemoValue(currentValue: number): number {
+  const currentIndex = DEMO_CYCLE.indexOf(currentValue);
+  return DEMO_CYCLE[currentIndex < 0 ? 0 : (currentIndex + 1) % DEMO_CYCLE.length];
 }
 
 function levelOf(value: number | null) {
@@ -321,13 +327,9 @@ export default function Home() {
         const createdAt = new Date().toISOString();
         setDemoReadings((current) => {
           const previousValue = current[current.length - 1]?.value ?? 45;
-          const drift = previousValue < 35 ? 1 : previousValue > 65 ? -1 : 0;
-          const variation = Math.floor(Math.random() * 7) - 3;
-          const change = drift + variation || (Math.random() < 0.5 ? -1 : 1);
-          const nextValue = Math.min(80, Math.max(20, previousValue + change));
           return [
             ...current.slice(-39),
-            { value: nextValue, created_at: createdAt },
+            { value: nextDemoValue(previousValue), created_at: createdAt },
           ];
         });
         setNow(Date.now());
